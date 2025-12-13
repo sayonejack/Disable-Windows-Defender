@@ -1,0 +1,79 @@
+Windows Defender 禁用工具 v4.0
+=============================
+
+支持系统: Windows 10/11 (包括最新的 Windows 11 24H2/25H2)
+
+使用方法:
+---------
+1. 双击运行 Disable-Windows-Defender-Run.bat 禁用系统杀毒
+2. 如需恢复，运行 Enable-Windows-Defender-Run.bat
+
+Windows 11 25H2 特别说明:
+------------------------
+本脚本针对 Windows 11 25H2 进行了重大更新，采用了最新的禁用方法：
+
+1. TrustedInstaller 权限方法 - 使用系统最高权限执行关键操作
+2. MpCmdRun -DisableService - 直接调用 Defender 命令行禁用服务
+3. 进程启动阻止 (IFEO) - 阻止 Defender 进程重新启动
+4. 注册表类清理 - 清除 Defender COM 组件注册
+5. WMI 日志禁用 - 禁用 Defender 诊断日志
+
+如果禁用失败:
+------------
+1. 首先手动关闭"篡改保护":
+   - 打开 Windows 安全中心
+   - 病毒和威胁防护 -> 病毒和威胁防护设置
+   - 关闭"篡改保护"
+   
+2. 重新运行脚本
+
+3. 如仍然失败，可尝试进入安全模式后运行
+
+阶段说明:
+--------
+Phase1: 禁用篡改保护、智能应用控制、实时保护
+Phase2: 配置组策略、禁用服务、禁用 SpyNet、禁用通知
+Phase3: 禁用 SmartScreen、移除右键菜单、禁用计划任务、隐藏设置页面、阻止更新
+        (Win11 25H2: 阻止进程启动、清理注册表类)
+
+-----------------------------
+English Version:
+-----------------------------
+
+Windows Defender Disabler v4.0
+==============================
+
+Supported: Windows 10/11 (including Windows 11 24H2/25H2)
+
+Usage:
+------
+1. Double-click Disable-Windows-Defender-Run.bat to disable Windows Defender
+2. To re-enable, run Enable-Windows-Defender-Run.bat
+
+Windows 11 25H2 Special Notes:
+------------------------------
+This script has been significantly updated for Windows 11 25H2 with latest methods:
+
+1. TrustedInstaller privilege method - Uses highest system privileges
+2. MpCmdRun -DisableService - Directly calls Defender CLI to disable service
+3. Process launch blocking (IFEO) - Blocks Defender processes from restarting
+4. Registry class cleanup - Removes Defender COM component registrations
+5. WMI logger disable - Disables Defender diagnostic logging
+
+If disable fails:
+-----------------
+1. First manually disable "Tamper Protection":
+   - Open Windows Security Center
+   - Virus & threat protection -> Virus & threat protection settings
+   - Turn off "Tamper Protection"
+   
+2. Re-run the script
+
+3. If still failing, try running in Safe Mode
+
+Phase Descriptions:
+------------------
+Phase1: Disable Tamper Protection, Smart App Control, Real-time Protection
+Phase2: Configure Group Policies, Disable Services, Disable SpyNet, Disable Notifications
+Phase3: Disable SmartScreen, Remove Context Menu, Disable Tasks, Hide Settings, Block Updates
+        (Win11 25H2: Block Process Launch, Registry Class Cleanup)

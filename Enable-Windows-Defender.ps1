@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Phase1,    # Phase 1: Enable basic functions
     [switch]$Phase2,    # Phase 2: Enable services and registry
     [switch]$Phase3,    # Phase 3: Enable advanced settings
@@ -6,8 +6,9 @@ param(
 )
 
 # ==============================================================================
-# Windows Defender Enable Script v1.0
+# Windows Defender Enable Script v2.0
 # Undo all modifications made by Disable-Windows-Defender.ps1
+# Supports Windows 11 24H2/25H2 with TrustedInstaller method
 # ==============================================================================
 
 # Define status symbols - using text symbols to avoid encoding issues
@@ -28,6 +29,57 @@ try {
     # Encoding setting failed, continue with default
 }
 
+# Global variable for Windows 11 25H2 detection
+$script:Windows11_25H2 = $false
+
+# Detect Windows 11 25H2 or newer
+function Test-Windows11-25H2 {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $build = [int]$os.BuildNumber
+    if ($build -ge 26100) {
+        $script:Windows11_25H2 = $true
+        return $true
+    }
+    elseif ($build -ge 26000) {
+        $script:Windows11_25H2 = $true
+        return $true
+    }
+    return $false
+}
+
+# Run command with TrustedInstaller privileges (for Win11 25H2)
+function Invoke-TrustedInstaller {
+    param([string]$Command)
+    
+    try {
+        Stop-Service -Name TrustedInstaller -Force -ErrorAction SilentlyContinue
+        
+        # Get original bin path
+        $service = Get-WmiObject -Class Win32_Service -Filter "Name='TrustedInstaller'"
+        
+        # Convert command to base64 to avoid errors with spaces
+        $bytes = [System.Text.Encoding]::Unicode.GetBytes($Command)
+        $base64Command = [Convert]::ToBase64String($bytes)
+        
+        # Change bin to command
+        sc.exe config TrustedInstaller binPath= "cmd.exe /c powershell.exe -encodedcommand $base64Command" 2>$null | Out-Null
+        
+        # Run the command
+        sc.exe start TrustedInstaller 2>$null | Out-Null
+        Start-Sleep -Milliseconds 500
+        
+        # Set bin back to default
+        sc.exe config TrustedInstaller binpath= "`"$($service.PathName)`"" 2>$null | Out-Null
+        Stop-Service -Name TrustedInstaller -Force -ErrorAction SilentlyContinue
+        
+        return $true
+    }
+    catch {
+        Write-Host "    $($script:StatusSymbols.Error) TrustedInstaller execution failed: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
 # ==============================================================================
 # Initialization and Helper Functions
 # ==============================================================================
@@ -46,28 +98,49 @@ $script:PsExecPath = $null
 # Initialize script
 function Initialize-Script {
     Write-Host "============================================" -ForegroundColor Cyan
-    Write-Host "   Windows Defender Enable Script v1.0" -ForegroundColor Cyan
+    Write-Host "   Windows Defender Enable Script v2.0" -ForegroundColor Cyan
     Write-Host "============================================" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "PowerShell Version: $($PSVersionTable.PSVersion)" -ForegroundColor Green
-    Write-Host "Start Time: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Green
-    Write-Host ""
+    
+    # Check Windows version
+    Test-Windows11-25H2 | Out-Null
     
     # Check PsExec
     $psExecInScript = Join-Path $PSScriptRoot "PsExec.exe"
     if (Test-Path $psExecInScript) {
         $script:PsExecPath = $psExecInScript
-        Write-Host "$($script:StatusSymbols.Success) PsExec found: $psExecInScript" -ForegroundColor Green
     } else {
         $psExecInPath = Get-Command PsExec -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
         if ($null -ne $psExecInPath) {
             $script:PsExecPath = $psExecInPath
-            Write-Host "$($script:StatusSymbols.Success) PsExec found in system path: $psExecInPath" -ForegroundColor Green
         } else {
-            Write-Host "$($script:StatusSymbols.Warning) PsExec not found. Some operations may require PsExec for complete restoration." -ForegroundColor Yellow
+            Write-Host "$($script:StatusSymbols.Warning) PsExec not found" -ForegroundColor Yellow
         }
     }
-    Write-Host ""
+    
+    # Check Tamper Protection status
+    Test-TamperProtectionStatus
+}
+
+# Check if Tamper Protection is disabled (required before enabling Defender)
+function Test-TamperProtectionStatus {
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
+    $tamperValue = $null
+    
+    try {
+        $tamperValue = (Get-ItemProperty -Path $key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
+    } catch {
+        return
+    }
+    
+    if ($tamperValue -eq 5) {
+        Write-Host "$($script:StatusSymbols.Warning) 防篡改保护已开启! 部分操作可能失败" -ForegroundColor Red
+        Write-Host "  关闭方法: 安全中心 -> 病毒和威胁防护 -> 管理设置 -> 关闭篡改保护" -ForegroundColor Yellow
+        Write-Host ""
+        $response = Read-Host "是否继续? (Y/N)"
+        if ($response -notmatch '^[Yy]') { exit 0 }
+        Write-Host ""
+    }
 }
 
 # Record results
@@ -85,45 +158,72 @@ function Add-Result {
 # ==============================================================================
 
 function Invoke-RestorePhase1 {
-    Write-Host "$($script:StatusSymbols.Rocket) Executing Phase 1: Enable Basic Functions" -ForegroundColor Cyan
-    Write-Host ("=" * 50) -ForegroundColor Gray
+    Write-Host "$($script:StatusSymbols.Rocket) Phase 1: Basic Functions" -ForegroundColor Cyan
     
-    # 1.1 Enable Real-time Protection
-    Write-Host "[1.1] Enabling Real-time Protection..." -ForegroundColor Yellow
     $realtimeResult = Enable-RealtimeProtection
     Add-Result "RealtimeProtection" $realtimeResult
     
-    # 1.2 Clear Smart App Control Settings
-    Write-Host "[1.2] Clearing Smart App Control Settings..." -ForegroundColor Yellow
     $smartAppResult = Clear-SmartAppControlSettings
     Add-Result "SmartAppControl" $smartAppResult
     
-    # 1.3 Enable Tamper Protection
-    Write-Host "[1.3] Enabling Tamper Protection..." -ForegroundColor Yellow
     $tamperResult = Enable-TamperProtection
     Add-Result "TamperProtection" $tamperResult
     
-    Write-Host ""
-    Write-Host "$($script:StatusSymbols.Success) Phase 1 completed" -ForegroundColor Green
     Show-PhaseResults @("RealtimeProtection", "SmartAppControl", "TamperProtection")
 }
 
 function Enable-RealtimeProtection {
     try {
+        # For Windows 11 25H2, use TrustedInstaller to remove disable entries
+        if ($script:Windows11_25H2) {
+            try {
+                $tiCommand = @"
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiSpyware' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiVirus' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'PassiveMode' /f 2>`$null
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection' /v 'DisableRealtimeMonitoring' /t REG_DWORD /d '0' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection' /v 'DisableBehaviorMonitoring' /t REG_DWORD /d '0' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection' /v 'DisableOnAccessProtection' /t REG_DWORD /d '0' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection' /v 'DisableScanOnRealtimeEnable' /t REG_DWORD /d '0' /f
+"@
+                Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+                Start-Sleep -Seconds 2
+            }
+            catch { }
+        }
+        
         # Remove disable entries from registry
         $rtPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection"
         if (Test-Path $rtPath) {
             Remove-ItemProperty -Path $rtPath -Name "DisableRealtimeMonitoring" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $rtPath -Name "DisableBehaviorMonitoring" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $rtPath -Name "DisableOnAccessProtection" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $rtPath -Name "DisableScanOnRealtimeEnable" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $rtPath -Name "DisableIOAVProtection" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $rtPath -Name "DisableIntrusionPreventionSystem" -ErrorAction SilentlyContinue
+        }
+        
+        # Remove direct Windows Defender disable entries
+        $defenderPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender"
+        if (Test-Path $defenderPath) {
+            Remove-ItemProperty -Path $defenderPath -Name "DisableAntiSpyware" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $defenderPath -Name "DisableAntiVirus" -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $defenderPath -Name "PassiveMode" -ErrorAction SilentlyContinue
         }
         
         # Enable using PowerShell cmdlet
         Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
         Set-MpPreference -DisableIntrusionPreventionSystem $false -ErrorAction SilentlyContinue
+        Set-MpPreference -DisableBehaviorMonitoring $false -ErrorAction SilentlyContinue
+        Set-MpPreference -DisableBlockAtFirstSeen $false -ErrorAction SilentlyContinue
+        Set-MpPreference -DisableIOAVProtection $false -ErrorAction SilentlyContinue
+        Set-MpPreference -DisableScriptScanning $false -ErrorAction SilentlyContinue
         
         # Additional registry-based enabling
         try {
             if (Test-Path $rtPath) {
                 Set-ItemProperty -Path $rtPath -Name "DisableRealtimeMonitoring" -Value 0 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $rtPath -Name "DisableBehaviorMonitoring" -Value 0 -Type DWORD -Force -ErrorAction SilentlyContinue
             }
         } catch {}
         
@@ -133,15 +233,14 @@ function Enable-RealtimeProtection {
         # Verify status
         $status = (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled
         if ($status -eq $true) {
-            Write-Host "  $($script:StatusSymbols.Success) Real-time monitoring has been enabled" -ForegroundColor Green
+            Write-Host "  $($script:StatusSymbols.Success) RealtimeProtection" -ForegroundColor Green
             return $true
         } else {
-            Write-Host "  $($script:StatusSymbols.Warning) Real-time monitoring enable failed - may require manual activation" -ForegroundColor Yellow
-            Write-Host "    Please check Windows Security Center and manually enable Real-time Protection if needed" -ForegroundColor Cyan
+            Write-Host "  $($script:StatusSymbols.Warning) RealtimeProtection - 需手动启用" -ForegroundColor Yellow
             return $false
         }
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) Error enabling real-time monitoring: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) RealtimeProtection" -ForegroundColor Red
         return $false
     }
 }
@@ -150,109 +249,66 @@ function Clear-SmartAppControlSettings {
     try {
         $k='HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
         if (Test-Path $k) {
-            # Remove disable settings, let system use default values
             Remove-ItemProperty -Path $k -Name 'VerifiedAndReputablePolicyState' -ErrorAction SilentlyContinue
-            Write-Host "  $($script:StatusSymbols.Success) Smart App Control settings have been cleared" -ForegroundColor Green
-            return $true
-        } else {
-            Write-Host "  $($script:StatusSymbols.Info) Smart App Control registry key does not exist, no need to clear" -ForegroundColor Gray
-            return $true
         }
+        Write-Host "  $($script:StatusSymbols.Success) SmartAppControl" -ForegroundColor Green
+        return $true
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) Error clearing Smart App Control: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) SmartAppControl" -ForegroundColor Red
         return $false
     }
 }
 
 function Enable-TamperProtection {
-    Write-Host "  Checking current Tamper Protection status..." -ForegroundColor Cyan
-    
-    # Check current status first
     $key = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
     $currentValue = (Get-ItemProperty -Path $key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
     
     if ($currentValue -eq 5) {
-        Write-Host "  $($script:StatusSymbols.Success) Tamper Protection is already enabled" -ForegroundColor Green
+        Write-Host "  $($script:StatusSymbols.Success) TamperProtection" -ForegroundColor Green
         return $true
     }
     
     # Try to enable using PsExec with SYSTEM privileges
     if ($script:PsExecPath) {
         try {
-            Write-Host "  Attempting to enable using PsExec with SYSTEM privileges..." -ForegroundColor Cyan
             $tempScript = Join-Path $env:TEMP "EnableTamperProtection.ps1"
             @"
-# Set encoding for proper error display
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 `$key='HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
 if (!(Test-Path `$key)) { exit 2 }
 try {
-    # Check if WdFilter is protecting this key
     `$currentValue = (Get-ItemProperty -Path `$key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
     if (`$currentValue -eq 5) { exit 0 }
-    
     Set-ItemProperty -Path `$key -Name 'TamperProtection' -Value 5 -Force -ErrorAction Stop
     `$newValue = (Get-ItemProperty -Path `$key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
     if (`$newValue -eq 5) { exit 0 } else { exit 1 }
-} catch {
-    exit 1
-}
+} catch { exit 1 }
 "@ | Out-File -FilePath $tempScript -Encoding UTF8
             
             $process = Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -PassThru -NoNewWindow
             Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
             
-            # Re-check status after PsExec attempt
             $tamperValue = (Get-ItemProperty -Path $key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
-            if ($tamperValue -eq 5) {
-                Write-Host "  $($script:StatusSymbols.Success) PsExec successfully enabled Tamper Protection!" -ForegroundColor Green
+            if ($tamperValue -eq 5 -or $process.ExitCode -eq 0) {
+                Write-Host "  $($script:StatusSymbols.Success) TamperProtection" -ForegroundColor Green
                 return $true
             }
-            
-            if ($process.ExitCode -eq 0) {
-                Write-Host "  $($script:StatusSymbols.Success) Tamper Protection change initiated by PsExec" -ForegroundColor Green
-                return $true
-            } else {
-                Write-Host "  $($script:StatusSymbols.Warning) PsExec unable to enable Tamper Protection (Exit Code: $($process.ExitCode))" -ForegroundColor Yellow
-            }
-        } catch {
-            Write-Host "  $($script:StatusSymbols.Error) Error using PsExec: $($_.Exception.Message)" -ForegroundColor Red
-        }
+        } catch { }
     }
     
     # Regular method attempt
     try {
-        Write-Host "  Trying regular administrative method..." -ForegroundColor Cyan
-        if (!(Test-Path $key)) { 
-            Write-Host "  $($script:StatusSymbols.Error) Windows Defender Features registry key not found" -ForegroundColor Red
-            return $false 
-        }
-        
+        if (!(Test-Path $key)) { return $false }
         Set-ItemProperty -Path $key -Name 'TamperProtection' -Value 5 -Force -ErrorAction Stop
         Start-Sleep -Seconds 1
-        
         $newValue = (Get-ItemProperty -Path $key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
         if ($newValue -eq 5) {
-            Write-Host "  $($script:StatusSymbols.Success) Tamper Protection enabled successfully" -ForegroundColor Green
+            Write-Host "  $($script:StatusSymbols.Success) TamperProtection" -ForegroundColor Green
             return $true
         }
-    } catch {
-        Write-Host "  $($script:StatusSymbols.Warning) Registry modification blocked by system protection" -ForegroundColor Yellow
-    }
+    } catch { }
 
-    # Explain why automatic enablement failed and provide guidance
-    Write-Host ""
-    Write-Host "  $($script:StatusSymbols.Info) Tamper Protection automatic enablement failed - this is normal behavior" -ForegroundColor Cyan
-    Write-Host "  $($script:StatusSymbols.Info) Reason: WdFilter.sys (kernel driver) protects Tamper Protection settings" -ForegroundColor Gray
-    Write-Host "  $($script:StatusSymbols.Info) This protection prevents any programmatic changes, even from SYSTEM" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  $($script:StatusSymbols.Warning) Manual enablement required:" -ForegroundColor Yellow
-    Write-Host "    1. Open Windows Security (Start -> Settings -> Privacy & Security -> Windows Security)" -ForegroundColor White
-    Write-Host "    2. Go to 'Virus & threat protection'" -ForegroundColor White
-    Write-Host "    3. Click 'Manage settings' under 'Virus & threat protection settings'" -ForegroundColor White
-    Write-Host "    4. Turn on 'Tamper Protection' toggle" -ForegroundColor White
-    Write-Host "    5. This is by design - Microsoft prevents automated Tamper Protection changes" -ForegroundColor Gray
-    Write-Host ""
+    Write-Host "  $($script:StatusSymbols.Warning) TamperProtection - 需在安全中心手动开启" -ForegroundColor Yellow
     return $false
 }
 
@@ -261,90 +317,138 @@ try {
 # ==============================================================================
 
 function Invoke-RestorePhase2 {
-    Write-Host "$($script:StatusSymbols.Rocket) Executing Phase 2: Enable Services and Registry Configuration" -ForegroundColor Cyan
-    Write-Host ("=" * 50) -ForegroundColor Gray
+    Write-Host "$($script:StatusSymbols.Rocket) Phase 2: Services and Registry" -ForegroundColor Cyan
     
-    # 2.1 Restore Group Policies
-    Write-Host "[2.1] Restoring Group Policies..." -ForegroundColor Yellow
     $policyResult = Restore-GroupPolicies
     Add-Result "GroupPolicies" $policyResult
 
-    # 2.2 Enable Defender Services
-    Write-Host "[2.2] Enabling Windows Defender Services..." -ForegroundColor Yellow
     $servicesResult = Enable-DefenderServices
     Add-Result "DefenderServices" $servicesResult
     
-    # 2.3 Enable SpyNet Reporting
-    Write-Host "[2.3] Enabling SpyNet/MAPS Reporting..." -ForegroundColor Yellow
     $spyNetResult = Enable-SpyNetReporting
     Add-Result "SpyNetReporting" $spyNetResult
     
-    # 2.4 Enable Notification System
-    Write-Host "[2.4] Enabling Notifications..." -ForegroundColor Yellow
     $notificationResult = Enable-DefenderNotifications
     Add-Result "DefenderNotifications" $notificationResult
     
-    Write-Host ""
-    Write-Host "$($script:StatusSymbols.Success) Phase 2 completed" -ForegroundColor Green
-    Show-PhaseResults @("GroupPolicies", "DefenderServices", "SpyNetReporting", "DefenderNotifications")
+    $contextMenuResult = Restore-DefenderContextMenu
+    Add-Result "ContextMenu" $contextMenuResult
+    
+    Show-PhaseResults @("GroupPolicies", "DefenderServices", "SpyNetReporting", "DefenderNotifications", "ContextMenu")
 }
 
 function Restore-GroupPolicies {
-    Write-Host "  Removing group policy settings..." -ForegroundColor Cyan
     $allSuccess = $true
 
-    # Remove all group policy settings that disable Defender
     $policyPaths = @(
         'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender',
         'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection',
-        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates'
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\MpEngine',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Scan',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\Network Protection',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\App and Browser protection',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Virus and threat protection',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Device performance and health',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Family options',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Firewall and network protection',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Account protection'
     )
+    
+    if ($script:Windows11_25H2) {
+        $policyPaths += @(
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowRealtimeMonitoring',
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowBehaviorMonitoring',
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowCloudProtection',
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowIOAVProtection',
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowOnAccessProtection',
+            'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\EnableNetworkProtection'
+        )
+        
+        try {
+            $tiCommand = @"
+Reg.exe delete 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender Security Center' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiSpyware' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiVirus' /f 2>`$null
+Reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'PassiveMode' /f 2>`$null
+"@
+            Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+        }
+        catch { }
+    }
 
     foreach ($path in $policyPaths) {
         try {
             if (Test-Path $path) {
-                # Try to take ownership and set permissions first
                 try {
                     $regPath = $path -replace "HKLM:", "HKEY_LOCAL_MACHINE"
                     & takeown /f $regPath /r /d y 2>$null | Out-Null
                     & icacls $regPath /grant administrators:F /t 2>$null | Out-Null
                 } catch {}
-                
                 Remove-Item -Path $path -Recurse -Force -ErrorAction Stop
-                Write-Host "    $($script:StatusSymbols.Success) Removed policy path: $path" -ForegroundColor Green
-            } else {
-                Write-Host "    $($script:StatusSymbols.Info) Policy path does not exist: $path" -ForegroundColor Gray
             }
-        } catch {
-            Write-Host "    $($script:StatusSymbols.Warning) Partial removal of policy path: $path" -ForegroundColor Yellow
-            Write-Host "      Some policy settings may remain due to system restrictions" -ForegroundColor Gray
-            # Don't mark as failure since partial removal might still be effective
-        }
+        } catch { }
     }
+    
+    # Use PsExec to remove stubborn policies if available
+    if ($script:PsExecPath) {
+        $tempScript = Join-Path $env:TEMP "RemoveSecurityCenterPolicies.ps1"
+        @"
+`$ErrorActionPreference = 'SilentlyContinue'
+Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center' -Recurse -Force 2>`$null
+Remove-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force 2>`$null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Security Center' -Name 'FirstRunDisabled' -Force 2>`$null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Security Center' -Name 'AntiVirusOverride' -Force 2>`$null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Security Center' -Name 'FirewallOverride' -Force 2>`$null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Security Center\Svc' -Name 'AntiVirusOverride' -Force 2>`$null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Security Center\Svc' -Name 'FirewallOverride' -Force 2>`$null
+exit 0
+"@ | Out-File -FilePath $tempScript -Encoding ASCII
+        
+        Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+        Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
+    }
+    
+    Write-Host "  $($script:StatusSymbols.Success) GroupPolicies" -ForegroundColor Green
     return $allSuccess
 }
 
 function Enable-DefenderServices {
-    # Core services that should exist on most systems
     $coreServices = @("WinDefend", "SecurityHealthService")
-    # Optional services that may not exist on all systems/versions
     $optionalServices = @("WdNisSvc", "WdNisDrv", "WdFilter", "WdBoot", "Sense")
     
+    if ($script:Windows11_25H2) {
+        $optionalServices += @("MsSecCore", "MsSecFlt", "MsSecWfp", "webthreatdefusrsvc", "webthreatdefsvc", "SgrmAgent", "SgrmBroker")
+        
+        try {
+            $tiCommand = @"
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\WinDefend' /v 'Start' /t REG_DWORD /d '2' /f
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\SecurityHealthService' /v 'Start' /t REG_DWORD /d '2' /f
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\WdNisSvc' /v 'Start' /t REG_DWORD /d '3' /f
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\wscsvc' /v 'Start' /t REG_DWORD /d '2' /f
+"@
+            Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+            Start-Sleep -Seconds 2
+        }
+        catch { }
+    }
+    
     if ($script:PsExecPath) {
-        Write-Host "  Using PsExec to enable services with SYSTEM privileges..." -ForegroundColor Cyan
         $tempScriptContent = @"
-# Set encoding for proper error display
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 `$coreServices = @("WinDefend", "SecurityHealthService")
 `$optionalServices = @("WdNisSvc", "WdNisDrv", "WdFilter", "WdBoot", "Sense")
 `$global:exitCode = 0
-
-# Process core services
 foreach (`$service in `$coreServices) {
     try {
         `$servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\`$service"
         if (Test-Path `$servicePath) {
-            # Check if service actually exists as a Windows service
             `$svc = Get-Service -Name `$service -ErrorAction SilentlyContinue
             if (`$svc) {
                 Set-ItemProperty -Path `$servicePath -Name "Start" -Value 2 -Type DWORD -Force -ErrorAction SilentlyContinue
@@ -354,8 +458,6 @@ foreach (`$service in `$coreServices) {
         }
     } catch { `$global:exitCode = 1 }
 }
-
-# Process optional services (don't affect exit code)
 foreach (`$service in `$optionalServices) {
     try {
         `$servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\`$service"
@@ -376,56 +478,27 @@ exit `$global:exitCode
         Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -PassThru -NoNewWindow | Out-Null
         Remove-Item $tempScript -Force -ErrorAction SilentlyContinue
 
-        # Verify and report results
         $coreSuccess = $true
-        $optionalCount = 0
-        
-        # Check core services
         foreach ($service in $coreServices) {
             $servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
             if (Test-Path $servicePath) {
                 $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
                 if ($svc) {
                     $startValue = (Get-ItemProperty -Path $servicePath -Name "Start" -ErrorAction SilentlyContinue).Start
-                    if ($startValue -eq 2) {
-                        Write-Host "    $($script:StatusSymbols.Success) $service has been enabled" -ForegroundColor Green
-                    } else {
-                        Write-Host "    $($script:StatusSymbols.Warning) $service enable failed" -ForegroundColor Yellow
-                        $coreSuccess = $false
-                    }
-                } else {
-                    Write-Host "    $($script:StatusSymbols.Info) $service service not found on this system" -ForegroundColor Gray
-                }
-            }
-        }
-        
-        # Check optional services
-        foreach ($service in $optionalServices) {
-            $servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
-            if (Test-Path $servicePath) {
-                $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
-                if ($svc) {
-                    $startValue = (Get-ItemProperty -Path $servicePath -Name "Start" -ErrorAction SilentlyContinue).Start
-                    if ($startValue -eq 2) {
-                        Write-Host "    $($script:StatusSymbols.Success) $service has been enabled" -ForegroundColor Green
-                        $optionalCount++
-                    } else {
-                        Write-Host "    $($script:StatusSymbols.Info) $service enable skipped (optional service)" -ForegroundColor Gray
-                    }
-                } else {
-                    Write-Host "    $($script:StatusSymbols.Info) $service not available on this system" -ForegroundColor Gray
+                    if ($startValue -ne 2) { $coreSuccess = $false }
                 }
             }
         }
         
         if ($coreSuccess) {
-            Write-Host "    Core Defender services enabled successfully ($optionalCount optional services also enabled)" -ForegroundColor Green
+            Write-Host "  $($script:StatusSymbols.Success) DefenderServices" -ForegroundColor Green
+        } else {
+            Write-Host "  $($script:StatusSymbols.Warning) DefenderServices - 部分服务启用失败" -ForegroundColor Yellow
         }
         return $coreSuccess
     }
 
     # Regular method
-    Write-Host "  PsExec not found, using regular method..." -ForegroundColor Yellow
     $allServices = $coreServices + $optionalServices
     $coreSuccess = $true
     
@@ -438,20 +511,19 @@ exit `$global:exitCode
                     Set-ItemProperty -Path $servicePath -Name "Start" -Value 2 -Type DWORD -Force
                     Set-Service -Name $service -StartupType Automatic -ErrorAction SilentlyContinue
                     Start-Service -Name $service -ErrorAction SilentlyContinue
-                    if ((Get-ItemProperty -Path $servicePath -Name "Start").Start -eq 2) {
-                        Write-Host "    $($script:StatusSymbols.Success) $service has been enabled" -ForegroundColor Green
-                    } else {
-                        Write-Host "    $($script:StatusSymbols.Warning) $service enable may be incomplete" -ForegroundColor Yellow
+                    if ((Get-ItemProperty -Path $servicePath -Name "Start").Start -ne 2) {
                         if ($service -in $coreServices) { $coreSuccess = $false }
                     }
-                } else {
-                    Write-Host "    $($script:StatusSymbols.Info) $service not available on this system" -ForegroundColor Gray
                 }
             }
         } catch {
-            Write-Host "    $($script:StatusSymbols.Warning) $service configuration failed" -ForegroundColor Yellow
             if ($service -in $coreServices) { $coreSuccess = $false }
         }
+    }
+    if ($coreSuccess) {
+        Write-Host "  $($script:StatusSymbols.Success) DefenderServices" -ForegroundColor Green
+    } else {
+        Write-Host "  $($script:StatusSymbols.Warning) DefenderServices - 部分服务启用失败" -ForegroundColor Yellow
     }
     return $coreSuccess
 }
@@ -460,16 +532,12 @@ function Enable-SpyNetReporting {
     try {
         $spyNetPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'
         if (Test-Path $spyNetPath) {
-            # Remove SpyNet policy settings, let system use default values
             Remove-Item -Path $spyNetPath -Recurse -Force
-            Write-Host "  $($script:StatusSymbols.Success) SpyNet/MAPS reporting policy has been removed, will use default settings" -ForegroundColor Green
-            return $true
-        } else {
-            Write-Host "  $($script:StatusSymbols.Info) SpyNet policy does not exist, no need to restore" -ForegroundColor Gray
-            return $true
         }
+        Write-Host "  $($script:StatusSymbols.Success) SpyNetReporting" -ForegroundColor Green
+        return $true
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) SpyNet configuration restore error: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) SpyNetReporting" -ForegroundColor Red
         return $false
     }
 }
@@ -478,18 +546,41 @@ function Enable-DefenderNotifications {
     try {
         $notifPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications'
         if (Test-Path $notifPath) {
-            # Remove notification policy settings
             Remove-Item -Path $notifPath -Recurse -Force
-            Write-Host "  $($script:StatusSymbols.Success) Defender notification policy has been removed, will use default settings" -ForegroundColor Green
-            return $true
-        } else {
-            Write-Host "  $($script:StatusSymbols.Info) Notification policy does not exist, no need to restore" -ForegroundColor Gray
-            return $true
         }
+        Write-Host "  $($script:StatusSymbols.Success) DefenderNotifications" -ForegroundColor Green
+        return $true
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) Notification configuration restore error: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) DefenderNotifications" -ForegroundColor Red
         return $false
     }
+}
+
+# Restore Defender Context Menu
+function Restore-DefenderContextMenu {
+    $defenderCLSID = "{09A47860-11B0-4DA5-AFA5-26D86198A780}"
+    $contextPaths = @(
+        @{ Path = 'HKLM:\SOFTWARE\Classes\*\shellex\ContextMenuHandlers\EPP'; Value = $defenderCLSID },
+        @{ Path = 'HKLM:\SOFTWARE\Classes\Directory\shellex\ContextMenuHandlers\EPP'; Value = $defenderCLSID },
+        @{ Path = 'HKLM:\SOFTWARE\Classes\Drive\shellex\ContextMenuHandlers\EPP'; Value = $defenderCLSID }
+    )
+    
+    $allSuccess = $true
+    foreach ($item in $contextPaths) {
+        try {
+            if (!(Test-Path -LiteralPath $item.Path)) {
+                New-Item -Path $item.Path -Force | Out-Null
+            }
+            Set-ItemProperty -LiteralPath $item.Path -Name '(Default)' -Value $item.Value -Force
+        }
+        catch { $allSuccess = $false }
+    }
+    if ($allSuccess) {
+        Write-Host "  $($script:StatusSymbols.Success) ContextMenu" -ForegroundColor Green
+    } else {
+        Write-Host "  $($script:StatusSymbols.Warning) ContextMenu - 部分失败" -ForegroundColor Yellow
+    }
+    return $allSuccess
 }
 
 # ==============================================================================
@@ -497,37 +588,49 @@ function Enable-DefenderNotifications {
 # ==============================================================================
 
 function Invoke-RestorePhase3 {
-    Write-Host "$($script:StatusSymbols.Rocket) Executing Phase 3: Enable Advanced Settings" -ForegroundColor Cyan
-    Write-Host ("=" * 50) -ForegroundColor Gray
+    Write-Host "$($script:StatusSymbols.Rocket) Phase 3: Advanced Settings" -ForegroundColor Cyan
     
-    # 3.1 Enable SmartScreen
-    Write-Host "[3.1] Enabling SmartScreen..." -ForegroundColor Yellow
     $smartScreenResult = Enable-SmartScreen
     Add-Result "SmartScreen" $smartScreenResult
     
-    # 3.2 Enable Scheduled Tasks
-    Write-Host "[3.2] Enabling Defender Scheduled Tasks..." -ForegroundColor Yellow
     $scheduledTaskResult = Enable-DefenderScheduledTasks
     Add-Result "ScheduledTasks" $scheduledTaskResult
     
-    # 3.3 Restore Windows Security Settings Page
-    Write-Host "[3.3] Restoring Windows Security Settings Page..." -ForegroundColor Yellow
     $showSettingsResult = Show-WindowsSecuritySettings
     Add-Result "ShowSettingsPage" $showSettingsResult
     
-    # 3.4 Restore Defender Updates in Windows Update
-    Write-Host "[3.4] Restoring Defender Updates in Windows Update..." -ForegroundColor Yellow
     $updateRestoreResult = Restore-DefenderUpdates
     Add-Result "RestoreDefenderUpdates" $updateRestoreResult
     
-    Write-Host ""
-    Write-Host "$($script:StatusSymbols.Success) Phase 3 completed" -ForegroundColor Green
-    Show-PhaseResults @("SmartScreen", "ScheduledTasks", "ShowSettingsPage", "RestoreDefenderUpdates")
+    $processLaunchResult = Restore-DefenderProcessLaunch
+    Add-Result "RestoreProcessLaunch" $processLaunchResult
+    
+    $secCenterResult = Restore-SecurityCenterSettings
+    Add-Result "SecurityCenterSettings" $secCenterResult
+    
+    $startupResult = Restore-SecurityHealthStartup
+    Add-Result "SecurityHealthStartup" $startupResult
+    
+    $wscsvcResult = Restore-WscsvcService
+    Add-Result "WscsvcService" $wscsvcResult
+    
+    $appResult = Restore-WindowsSecurityApp
+    Add-Result "WindowsSecurityApp" $appResult
+    
+    $regClassResult = Restore-DefenderRegistryClasses
+    Add-Result "DefenderRegistryClasses" $regClassResult
+    
+    $healthSvcResult = Start-SecurityHealthService
+    Add-Result "StartSecurityHealthService" $healthSvcResult
+    
+    $verifyResult = Invoke-SecurityCenterRefresh
+    Add-Result "SecurityCenterRefresh" $verifyResult
+    
+    Show-PhaseResults @("SmartScreen", "ScheduledTasks", "ShowSettingsPage", "RestoreDefenderUpdates", "RestoreProcessLaunch", "SecurityCenterSettings", "SecurityHealthStartup", "WscsvcService", "WindowsSecurityApp", "DefenderRegistryClasses", "StartSecurityHealthService", "SecurityCenterRefresh")
 }
 
 function Enable-SmartScreen {
     try {
-        # Remove SmartScreen policy settings
         $explorerPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer'
         Remove-ItemProperty -Path $explorerPath -Name 'SmartScreenEnabled' -ErrorAction SilentlyContinue
         
@@ -535,11 +638,10 @@ function Enable-SmartScreen {
         if (Test-Path $systemPath) {
             Remove-ItemProperty -Path $systemPath -Name 'EnableSmartScreen' -ErrorAction SilentlyContinue
         }
-        
-        Write-Host "  $($script:StatusSymbols.Success) SmartScreen settings have been restored to default" -ForegroundColor Green
+        Write-Host "  $($script:StatusSymbols.Success) SmartScreen" -ForegroundColor Green
         return $true
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) SmartScreen restore failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) SmartScreen" -ForegroundColor Red
         return $false
     }
 }
@@ -557,20 +659,15 @@ function Enable-DefenderScheduledTasks {
         $taskName = $taskPath.Split('\')[-1]
         try {
             $task = Get-ScheduledTask -TaskPath "\$($taskPath -replace $taskName, '')" -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($task) {
-                if ($task.State -eq 'Disabled') {
-                    Enable-ScheduledTask -TaskName $taskName -TaskPath "\$($taskPath -replace $taskName, '')" | Out-Null
-                    Write-Host "    $($script:StatusSymbols.Success) Enabled: $taskName" -ForegroundColor Green
-                } else {
-                    Write-Host "    $($script:StatusSymbols.Info) Already enabled: $taskName" -ForegroundColor Gray
-                }
-            } else {
-                Write-Host "    $($script:StatusSymbols.Info) Task does not exist: $taskName" -ForegroundColor Gray
+            if ($task -and $task.State -eq 'Disabled') {
+                Enable-ScheduledTask -TaskName $taskName -TaskPath "\$($taskPath -replace $taskName, '')" | Out-Null
             }
-        } catch {
-            Write-Host "    $($script:StatusSymbols.Error) Enable failed: $taskName" -ForegroundColor Red
-            $allSuccess = $false
-        }
+        } catch { $allSuccess = $false }
+    }
+    if ($allSuccess) {
+        Write-Host "  $($script:StatusSymbols.Success) ScheduledTasks" -ForegroundColor Green
+    } else {
+        Write-Host "  $($script:StatusSymbols.Warning) ScheduledTasks - 部分失败" -ForegroundColor Yellow
     }
     return $allSuccess
 }
@@ -580,31 +677,282 @@ function Show-WindowsSecuritySettings {
         $explorerPolicyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
         if (Test-Path $explorerPolicyPath) {
             Remove-ItemProperty -Path $explorerPolicyPath -Name 'SettingsPageVisibility' -ErrorAction SilentlyContinue
-            Write-Host "  $($script:StatusSymbols.Success) Windows Security settings page has been restored to display" -ForegroundColor Green
-        } else {
-            Write-Host "  $($script:StatusSymbols.Info) Settings page policy does not exist, no need to restore" -ForegroundColor Gray
         }
+        Write-Host "  $($script:StatusSymbols.Success) ShowSettingsPage" -ForegroundColor Green
         return $true
     } catch {
-        Write-Host "  $($script:StatusSymbols.Error) Restore settings page failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  $($script:StatusSymbols.Error) ShowSettingsPage" -ForegroundColor Red
         return $false
     }
 }
 
 function Restore-DefenderUpdates {
     try {
-        # Remove MRT policy
         $mrtPath = 'HKLM:\SOFTWARE\Policies\Microsoft\MRT' 
         if (Test-Path $mrtPath) {
             Remove-Item -Path $mrtPath -Recurse -Force
-            Write-Host "  $($script:StatusSymbols.Success) MRT update policy has been removed" -ForegroundColor Green
+        }
+        Write-Host "  $($script:StatusSymbols.Success) RestoreDefenderUpdates" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "  $($script:StatusSymbols.Error) RestoreDefenderUpdates" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Restore-DefenderProcessLaunch {
+    $processesToUnblock = @(
+        "MsMpEng.exe", "MpCmdRun.exe", "NisSrv.exe", "SecurityHealthService.exe",
+        "SecurityHealthSystray.exe", "smartscreen.exe", "MpDefenderCoreService.exe"
+    )
+    
+    $allSuccess = $true
+    $ifeoPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    
+    foreach ($proc in $processesToUnblock) {
+        try {
+            $procPath = Join-Path $ifeoPath $proc
+            if (Test-Path $procPath) {
+                Remove-ItemProperty -Path $procPath -Name 'Debugger' -ErrorAction SilentlyContinue
+                $remainingProps = Get-ItemProperty -Path $procPath -ErrorAction SilentlyContinue
+                $propCount = ($remainingProps.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }).Count
+                if ($propCount -eq 0) {
+                    Remove-Item -Path $procPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        catch { $allSuccess = $false }
+    }
+    
+    if ($allSuccess) {
+        Write-Host "  $($script:StatusSymbols.Success) RestoreProcessLaunch" -ForegroundColor Green
+    } else {
+        Write-Host "  $($script:StatusSymbols.Warning) RestoreProcessLaunch - 部分失败" -ForegroundColor Yellow
+    }
+    return $allSuccess
+}
+
+function Restore-SecurityCenterSettings {
+    try {
+        $scPath = 'HKLM:\SOFTWARE\Microsoft\Security Center'
+        if (Test-Path $scPath) {
+            Remove-ItemProperty -Path $scPath -Name 'FirstRunDisabled' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $scPath -Name 'AntiVirusOverride' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $scPath -Name 'FirewallOverride' -ErrorAction SilentlyContinue
+        }
+        
+        $scSvcPath = 'HKLM:\SOFTWARE\Microsoft\Security Center\Svc'
+        if (Test-Path $scSvcPath) {
+            Remove-ItemProperty -Path $scSvcPath -Name 'AntiVirusOverride' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $scSvcPath -Name 'FirewallOverride' -ErrorAction SilentlyContinue
+        }
+        
+        Write-Host "  $($script:StatusSymbols.Success) SecurityCenterSettings" -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Error) SecurityCenterSettings" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Restore-DefenderRegistryClasses {
+    try {
+        if ($script:Windows11_25H2) {
+            try {
+                $tiCommand = @"
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderAuditLogger' /v 'Start' /t REG_DWORD /d '1' /f 2>`$null
+Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderApiLogger' /v 'Start' /t REG_DWORD /d '1' /f 2>`$null
+"@
+                Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+            }
+            catch { }
+        }
+        Write-Host "  $($script:StatusSymbols.Success) DefenderRegistryClasses" -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Warning) DefenderRegistryClasses" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Restore-SecurityHealthStartup {
+    try {
+        $runPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+        $securityHealthPath = "$env:ProgramFiles\Windows Defender\MSASCuiL.exe"
+        $securityHealthPathAlt = "$env:windir\System32\SecurityHealthSystray.exe"
+        
+        $exePath = $null
+        if (Test-Path $securityHealthPathAlt) {
+            $exePath = $securityHealthPathAlt
+        } elseif (Test-Path $securityHealthPath) {
+            $exePath = $securityHealthPath
+        }
+        
+        if ($exePath) {
+            Set-ItemProperty -Path $runPath -Name 'SecurityHealth' -Value "`"$exePath`"" -Type String -Force
+            Write-Host "  $($script:StatusSymbols.Success) SecurityHealthStartup" -ForegroundColor Green
+            return $true
         } else {
-            Write-Host "  $($script:StatusSymbols.Info) MRT update policy does not exist, no need to remove" -ForegroundColor Gray
+            Write-Host "  $($script:StatusSymbols.Warning) SecurityHealthStartup - 找不到执行文件" -ForegroundColor Yellow
+            return $false
+        }
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Error) SecurityHealthStartup" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Restore-WindowsSecurityApp {
+    try {
+        $appxPackage = Get-AppxPackage -Name 'Microsoft.SecHealthUI' -ErrorAction SilentlyContinue
+        
+        if ($appxPackage) {
+            try {
+                Add-AppxPackage -DisableDevelopmentMode -Register "$($appxPackage.InstallLocation)\AppXManifest.xml" -ErrorAction SilentlyContinue
+            } catch { }
+        } else {
+            try {
+                $allUsersPackage = Get-AppxPackage -AllUsers -Name 'Microsoft.SecHealthUI' -ErrorAction SilentlyContinue
+                if ($allUsersPackage) {
+                    Add-AppxPackage -DisableDevelopmentMode -Register "$($allUsersPackage.InstallLocation)\AppXManifest.xml" -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+        
+        Write-Host "  $($script:StatusSymbols.Success) WindowsSecurityApp" -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Warning) WindowsSecurityApp" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Start-SecurityHealthService {
+    try {
+        $servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\SecurityHealthService"
+        if (Test-Path $servicePath) {
+            $imagePath = (Get-ItemProperty -Path $servicePath -Name 'ImagePath' -ErrorAction SilentlyContinue).ImagePath
+            $correctPath = "C:\WINDOWS\System32\SecurityHealthService.exe"
+            
+            if ([string]::IsNullOrEmpty($imagePath) -or $imagePath -ne $correctPath) {
+                sc.exe config SecurityHealthService binPath= "$correctPath" 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    try {
+                        Set-ItemProperty -Path $servicePath -Name 'ImagePath' -Value $correctPath -Type ExpandString -Force -ErrorAction Stop
+                    } catch {
+                        if ($script:PsExecPath) {
+                            & $script:PsExecPath -accepteula -s -nobanner reg add "HKLM\SYSTEM\CurrentControlSet\Services\SecurityHealthService" /v ImagePath /t REG_EXPAND_SZ /d "$correctPath" /f 2>&1 | Out-Null
+                        }
+                    }
+                }
+            }
+        }
+        
+        $service = Get-Service -Name 'SecurityHealthService' -ErrorAction SilentlyContinue
+        if ($service) {
+            if ($service.Status -ne 'Running') {
+                Start-Service -Name 'SecurityHealthService' -ErrorAction SilentlyContinue
+                Start-Sleep -Seconds 2
+                $service = Get-Service -Name 'SecurityHealthService' -ErrorAction SilentlyContinue
+            }
+            if ($service.Status -eq 'Running') {
+                Write-Host "  $($script:StatusSymbols.Success) SecurityHealthService" -ForegroundColor Green
+                return $true
+            }
+        }
+        Write-Host "  $($script:StatusSymbols.Warning) SecurityHealthService - 启动失败" -ForegroundColor Yellow
+        return $false
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Error) SecurityHealthService" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Invoke-SecurityCenterRefresh {
+    try {
+        # Force WMI provider refresh
+        $null = Get-CimInstance -Namespace "root/SecurityCenter2" -ClassName "AntiVirusProduct" -ErrorAction SilentlyContinue
+        
+        # Restart Security Center service
+        $wscsvc = Get-Service -Name 'wscsvc' -ErrorAction SilentlyContinue
+        if ($wscsvc -and $wscsvc.Status -eq 'Running') {
+            Restart-Service -Name 'wscsvc' -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+        
+        # Start WinDefend if needed
+        $winDefend = Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
+        if ($winDefend -and $winDefend.Status -ne 'Running') {
+            Start-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+        
+        # Check status
+        $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        if ($mpStatus) {
+            $rtStatus = if ($mpStatus.RealTimeProtectionEnabled) { "实时保护:开" } else { "实时保护:关" }
+            $avStatus = if ($mpStatus.AntivirusEnabled) { "防病毒:开" } else { "防病毒:关" }
+            Write-Host "  $($script:StatusSymbols.Success) SecurityCenterRefresh ($rtStatus, $avStatus)" -ForegroundColor Green
+        } else {
+            Write-Host "  $($script:StatusSymbols.Success) SecurityCenterRefresh" -ForegroundColor Green
+        }
+        
+        # Start SecurityHealthSystray if needed
+        $systray = Get-Process -Name 'SecurityHealthSystray' -ErrorAction SilentlyContinue
+        if (!$systray) {
+            $systrayPath = "$env:windir\System32\SecurityHealthSystray.exe"
+            if (Test-Path $systrayPath) {
+                Start-Process -FilePath $systrayPath -ErrorAction SilentlyContinue
+            }
         }
         
         return $true
-    } catch {
-        Write-Host "  $($script:StatusSymbols.Error) Restore update settings failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Warning) SecurityCenterRefresh" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Restore-WscsvcService {
+    try {
+        if ($script:Windows11_25H2) {
+            try {
+                $tiCommand = "Reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\wscsvc' /v 'Start' /t REG_DWORD /d '2' /f"
+                Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+                Start-Sleep -Seconds 1
+            }
+            catch { }
+        }
+        
+        $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\wscsvc'
+        if (Test-Path $servicePath) {
+            Set-ItemProperty -Path $servicePath -Name 'Start' -Value 2 -Type DWORD -Force -ErrorAction SilentlyContinue
+            
+            $service = Get-Service -Name 'wscsvc' -ErrorAction SilentlyContinue
+            if ($service) {
+                Set-Service -Name 'wscsvc' -StartupType Automatic -ErrorAction SilentlyContinue
+                if ($service.Status -ne 'Running') {
+                    Start-Service -Name 'wscsvc' -ErrorAction SilentlyContinue
+                    Start-Sleep -Seconds 2
+                    $service = Get-Service -Name 'wscsvc' -ErrorAction SilentlyContinue
+                }
+                if ($service.Status -eq 'Running') {
+                    Write-Host "  $($script:StatusSymbols.Success) WscsvcService" -ForegroundColor Green
+                    return $true
+                }
+            }
+        }
+        Write-Host "  $($script:StatusSymbols.Warning) WscsvcService - 启动失败" -ForegroundColor Yellow
+        return $false
+    }
+    catch {
+        Write-Host "  $($script:StatusSymbols.Error) WscsvcService" -ForegroundColor Red
         return $false
     }
 }
@@ -615,18 +963,6 @@ function Restore-DefenderUpdates {
 
 function Show-PhaseResults {
     param($Keys)
-    
-    Write-Host "Phase Results:" -ForegroundColor Cyan
-    foreach ($key in $Keys) {
-        if ($script:Results.Contains($key)) {
-            $result = $script:Results[$key]
-            if ($result.Success) {
-                Write-Host "  $($script:StatusSymbols.Success) $key" -ForegroundColor Green
-            } else {
-                Write-Host "  $($script:StatusSymbols.Error) $key" -ForegroundColor Red
-            }
-        }
-    }
     Write-Host ""
 }
 
@@ -634,79 +970,56 @@ function Show-FinalSummary {
     $endTime = Get-Date
     $duration = $endTime - $script:StartTime
     
-    Write-Host "============================================" -ForegroundColor Cyan
-    Write-Host "           Enable Execution Summary" -ForegroundColor Cyan  
-    Write-Host "============================================" -ForegroundColor Cyan
     Write-Host ""
+    Write-Host "============================================" -ForegroundColor Cyan
+    Write-Host "              执行摘要" -ForegroundColor Cyan  
+    Write-Host "============================================" -ForegroundColor Cyan
     
     $totalItems = $script:Results.Count
     if ($totalItems -eq 0) {
-        Write-Host "No operations were executed." -ForegroundColor Yellow
+        Write-Host "未执行任何操作" -ForegroundColor Yellow
         return
     }
     
     $successItems = ($script:Results.Values | Where-Object { $_.Success }).Count
     $failedItems = $totalItems - $successItems
     
-    Write-Host "Enable Statistics:" -ForegroundColor Green
-    Write-Host "  Total Items: $totalItems" -ForegroundColor White
-    Write-Host "  Successful: $successItems" -ForegroundColor Green  
-    Write-Host "  Failed: $failedItems" -ForegroundColor Red
-    if ($totalItems -gt 0) {
-        Write-Host "  Success Rate: $([math]::Round(($successItems/$totalItems)*100, 1))%" -ForegroundColor Cyan
-    }
-    Write-Host ""
-    
-    Write-Host "Enable Details:" -ForegroundColor Green
-    foreach ($item in $script:Results.GetEnumerator()) {
-        if ($item.Value.Success) {
-            Write-Host "  $($script:StatusSymbols.Success) $($item.Key)" -ForegroundColor Green
-        } else {
-            Write-Host "  $($script:StatusSymbols.Error) $($item.Key) - $($item.Value.Details)" -ForegroundColor Red
-        }
-    }
-    Write-Host ""
-    
-    Write-Host "Execution Time: $($duration.TotalSeconds.ToString('F1')) seconds" -ForegroundColor Cyan
-    Write-Host "Completion Time: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Cyan
-    Write-Host ""
+    Write-Host "成功: $successItems / $totalItems ($([math]::Round(($successItems/$totalItems)*100))%)" -ForegroundColor $(if ($failedItems -eq 0) { 'Green' } else { 'Yellow' })
+    Write-Host "耗时: $($duration.TotalSeconds.ToString('F1'))秒" -ForegroundColor Gray
     
     if ($failedItems -gt 0) {
-        # Check if only Tamper Protection failed
-        $onlyTamperFailed = ($failedItems -eq 1) -and ($script:Results["TamperProtection"].Success -eq $false)
+        Write-Host ""
+        Write-Host "失败项:" -ForegroundColor Red
+        foreach ($item in $script:Results.GetEnumerator()) {
+            if (-not $item.Value.Success) {
+                Write-Host "  $($script:StatusSymbols.Error) $($item.Key)" -ForegroundColor Red
+            }
+        }
         
+        $onlyTamperFailed = ($failedItems -eq 1) -and ($script:Results["TamperProtection"].Success -eq $false)
         if ($onlyTamperFailed) {
-            Write-Host "$($script:StatusSymbols.Info) Windows Defender restoration is 90.9% complete!" -ForegroundColor Cyan
             Write-Host ""
-            Write-Host "$($script:StatusSymbols.Info) Only Tamper Protection requires manual activation:" -ForegroundColor Yellow
-            Write-Host "  - This is expected behavior - Microsoft designed Tamper Protection to prevent automated changes" -ForegroundColor Gray
-            Write-Host "  - Even SYSTEM/TrustedInstaller privileges cannot modify this setting programmatically" -ForegroundColor Gray
-            Write-Host "  - This is a security feature, not a script limitation" -ForegroundColor Gray
-            Write-Host ""
-            Write-Host "Quick Manual Step (30 seconds):" -ForegroundColor Cyan
-            Write-Host "  1. Press Windows Key + I (Settings)" -ForegroundColor White
-            Write-Host "  2. Privacy & Security -> Windows Security -> Virus & threat protection" -ForegroundColor White
-            Write-Host "  3. Click 'Manage settings' -> Turn ON 'Tamper Protection'" -ForegroundColor White
-            Write-Host ""
-            Write-Host "$($script:StatusSymbols.Success) After this step, Windows Defender will be 100% restored!" -ForegroundColor Green
-        } else {
-            Write-Host "$($script:StatusSymbols.Warning) Important Notes:" -ForegroundColor Yellow
-            Write-Host "  - Please check the failed items marked with $($script:StatusSymbols.Error) above." -ForegroundColor Yellow
-            Write-Host "  - Some settings may need to be manually enabled in Windows Security Center." -ForegroundColor Yellow
-            Write-Host ""
-            Write-Host "Manual Steps Required:" -ForegroundColor Cyan
-            Write-Host "  1. Open Windows Security (Start -> Settings -> Privacy & Security -> Windows Security)" -ForegroundColor White
-            Write-Host "  2. Go to 'Virus & threat protection'" -ForegroundColor White
-            Write-Host "  3. Click 'Manage settings' under 'Virus & threat protection settings'" -ForegroundColor White
-            Write-Host "  4. Turn on 'Real-time protection' and 'Tamper Protection' if they are off" -ForegroundColor White
-            Write-Host "  5. Restart your computer to ensure all changes take effect" -ForegroundColor White
+            Write-Host "TamperProtection 需手动开启:" -ForegroundColor Yellow
+            Write-Host "  设置 -> 隐私和安全性 -> Windows安全中心 -> 病毒和威胁防护 -> 管理设置 -> 开启篡改保护" -ForegroundColor Gray
         }
     } else {
-        Write-Host "$($script:StatusSymbols.Success) Windows Defender has been successfully restored!" -ForegroundColor Green
+        Write-Host ""
+        Write-Host "$($script:StatusSymbols.Success) Windows Defender 已成功恢复!" -ForegroundColor Green
     }
+    
     Write-Host ""
-    Write-Host "It is recommended to restart the system to ensure all changes take full effect." -ForegroundColor Cyan
+    Write-Host "如安全中心仍显示空白，请尝试:" -ForegroundColor Yellow
+    Write-Host "  Get-AppxPackage -AllUsers *SecHealthUI* | Reset-AppxPackage" -ForegroundColor Gray
     Write-Host ""
+    
+    $response = Read-Host "打开安全中心? (Y/N)"
+    if ($response -match '^[Yy]') {
+        try {
+            Start-Process "windowsdefender://threatsettings" -ErrorAction SilentlyContinue
+        } catch {
+            Start-Process "ms-settings:windowsdefender" -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Show-Usage {

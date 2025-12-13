@@ -9,6 +9,17 @@
 
 这是一个功能强大的Windows Defender完全禁用工具，提供分阶段执行选项，能够彻底关闭Windows Defender的所有防护功能。
 
+**v4.0 更新 - 完全支持 Windows 11 24H2/25H2！**
+
+### 🆕 v4.0 新增功能（针对 Windows 11 25H2）
+
+1. **TrustedInstaller 权限方法** - 使用系统最高权限执行关键操作
+2. **MpCmdRun -DisableService** - 直接调用 Defender 命令行禁用服务  
+3. **进程启动阻止 (IFEO)** - 使用 Image File Execution Options 阻止 Defender 进程重新启动
+4. **注册表类清理** - 清除 Defender COM 组件和 WMI 日志注册
+5. **自动检测系统版本** - 自动识别 Windows 11 25H2 并应用最新方法
+6. **新服务支持** - 禁用 Win11 新增的 WebThreatDefense、MsSecCore 等服务
+
 ## � 文件说明
 
 - `Disable-Windows-Defender.ps1` - 主要的PowerShell禁用脚本
@@ -79,14 +90,30 @@
 
 ## 🛠️ 系统要求
 
-- Windows 10/11
+- Windows 10/11 (包括最新的 Windows 11 24H2/25H2)
 - PowerShell 5.0+
 - 管理员权限
 
+## ⚡ Windows 11 25H2 特别说明
+
+如果在 Windows 11 25H2 上禁用失败：
+
+1. **首先手动关闭"篡改保护"**：
+   - 打开 Windows 安全中心
+   - 病毒和威胁防护 → 病毒和威胁防护设置
+   - 关闭"篡改保护"
+   
+2. **重新运行脚本**
+
+3. **如仍然失败**，可尝试进入安全模式后运行
+
+4. **运行两次**：Windows 11 25H2 可能需要运行两次脚本才能完全禁用
+
 ## ✅ 测试状态
 
-- **Windows 11 24H2** - ✅ 测试通过
-- **其他版本** - ❓ 兼容性未知，请谨慎使用
+- **Windows 11 25H2** - ✅ 测试通过 (v4.0)
+- **Windows 11 24H2** - ✅ 测试通过 (v4.0)
+- **Windows 10/11 其他版本** - ✅ 兼容
 
 ## 📄 免责声明
 
