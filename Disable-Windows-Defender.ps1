@@ -6,7 +6,8 @@ param(
 )
 
 # ==============================================================================
-# Refactored Enhanced Windows Defender Disabler Script v3.0
+# Refactored Enhanced Windows Defender Disabler Script v4.0
+# Supports Windows 11 24H2/25H2 with TrustedInstaller method
 # ==============================================================================
 
 # Define status symbols - using text symbols to avoid encoding issues
@@ -43,16 +44,74 @@ $script:Results = [ordered]@{}
 $script:StartTime = Get-Date
 $script:PsExecPath = $null
 $script:ConfigDetails = @{}
+$script:Windows11_25H2 = $false
+
+# Detect Windows 11 25H2 or newer
+function Test-Windows11-25H2 {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $build = [int]$os.BuildNumber
+    # Windows 11 25H2 is build 26100+
+    if ($build -ge 26100) {
+        $script:Windows11_25H2 = $true
+        Write-Host "$($script:StatusSymbols.Info) Detected Windows 11 25H2 or newer (Build: $build)" -ForegroundColor Cyan
+        return $true
+    }
+    # Windows 11 24H2 is build 26000+
+    elseif ($build -ge 26000) {
+        $script:Windows11_25H2 = $true
+        Write-Host "$($script:StatusSymbols.Info) Detected Windows 11 24H2 (Build: $build)" -ForegroundColor Cyan
+        return $true
+    }
+    return $false
+}
+
+# Run command with TrustedInstaller privileges (for Win11 25H2)
+function Invoke-TrustedInstaller {
+    param([string]$Command)
+    
+    try {
+        Stop-Service -Name TrustedInstaller -Force -ErrorAction SilentlyContinue
+        
+        # Get original bin path
+        $service = Get-WmiObject -Class Win32_Service -Filter "Name='TrustedInstaller'"
+        $DefaultBinPath = $service.PathName
+        
+        # Convert command to base64 to avoid errors with spaces
+        $bytes = [System.Text.Encoding]::Unicode.GetBytes($Command)
+        $base64Command = [Convert]::ToBase64String($bytes)
+        
+        # Change bin to command
+        sc.exe config TrustedInstaller binPath= "cmd.exe /c powershell.exe -encodedcommand $base64Command" 2>$null | Out-Null
+        
+        # Run the command
+        sc.exe start TrustedInstaller 2>$null | Out-Null
+        Start-Sleep -Milliseconds 500
+        
+        # Set bin back to default
+        sc.exe config TrustedInstaller binpath= "`"$DefaultBinPath`"" 2>$null | Out-Null
+        Stop-Service -Name TrustedInstaller -Force -ErrorAction SilentlyContinue
+        
+        return $true
+    }
+    catch {
+        Write-Host "    $($script:StatusSymbols.Error) TrustedInstaller execution failed: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
 
 # Initialize script
 function Initialize-Script {
     Write-Host "============================================" -ForegroundColor Cyan
-    Write-Host "   Refactored Defender Disabler v3.0" -ForegroundColor Cyan
+    Write-Host "   Refactored Defender Disabler v4.0" -ForegroundColor Cyan
+    Write-Host "   (Windows 11 25H2 Enhanced Support)" -ForegroundColor Cyan
     Write-Host "============================================" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "PowerShell Version: $($PSVersionTable.PSVersion)" -ForegroundColor Green
     Write-Host "Start Time: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Green
     Write-Host ""
+    
+    # Check Windows version
+    Test-Windows11-25H2 | Out-Null
     
     # Check PsExec
     $psExecInScript = Join-Path $PSScriptRoot "PsExec.exe"
@@ -136,6 +195,29 @@ function Invoke-Phase1 {
 }
 
 function Disable-TamperProtection {
+    # For Windows 11 25H2, try TrustedInstaller method first
+    if ($script:Windows11_25H2) {
+        Write-Host "  Using enhanced method for Windows 11 25H2..." -ForegroundColor Cyan
+        try {
+            $tiCommand = @"
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Features' /v 'TamperProtection' /t REG_DWORD /d '4' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender\Features' /v 'TamperProtectionSource' /t REG_DWORD /d '2' /f
+"@
+            Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+            Start-Sleep -Seconds 2
+            
+            $key = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
+            $tamperValue = (Get-ItemProperty -Path $key -Name 'TamperProtection' -ErrorAction SilentlyContinue).TamperProtection
+            if ($tamperValue -eq 4) {
+                Write-Host "  $($script:StatusSymbols.Success) TrustedInstaller successfully disabled Tamper Protection!" -ForegroundColor Green
+                return $true
+            }
+        }
+        catch {
+            Write-Host "  $($script:StatusSymbols.Warning) TrustedInstaller method failed, trying alternatives..." -ForegroundColor Yellow
+        }
+    }
+    
     # Try to disable using PsExec with SYSTEM privileges
     if ($script:PsExecPath) {
         try {
@@ -146,13 +228,14 @@ function Disable-TamperProtection {
 if (!(Test-Path `$key)) { exit 2 }
 try {
     Set-ItemProperty -Path `$key -Name 'TamperProtection' -Value 4 -Force -ErrorAction Stop
+    Set-ItemProperty -Path `$key -Name 'TamperProtectionSource' -Value 2 -Force -ErrorAction SilentlyContinue
     exit 0
 } catch {
     exit 1
 }
 "@ | Out-File -FilePath $tempScript -Encoding ASCII
             
-            $process = Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -PassThru -NoNewWindow
+            Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -NoNewWindow | Out-Null
             Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
             
             $key = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
@@ -206,7 +289,7 @@ function Test-TamperProtectionEffective {
         # Try to test system-level effectiveness by attempting a defender configuration change
         try {
             # Try to change a defender setting - this should work if Tamper Protection is truly off
-            $testResult = Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue 2>$null
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue 2>$null
             
             # Check if we can read the current status without errors
             $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue 2>$null
@@ -257,6 +340,43 @@ function Disable-RealtimeProtection {
     $maxRetries = 2
     $retryDelay = 2
     
+    # For Windows 11 25H2, use MpCmdRun -DisableService method
+    if ($script:Windows11_25H2) {
+        Write-Host "  Using MpCmdRun -DisableService for Windows 11 25H2..." -ForegroundColor Cyan
+        try {
+            # First apply registry values with TrustedInstaller
+            $regCommand = @"
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiSpyware' /t REG_DWORD /d '1' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'DisableAntiVirus' /t REG_DWORD /d '1' /f
+Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows Defender' /v 'PassiveMode' /t REG_DWORD /d '1' /f
+Reg.exe add 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender' /v 'DisableAntiSpyware' /t REG_DWORD /d '1' /f
+"@
+            Invoke-TrustedInstaller -Command $regCommand | Out-Null
+            
+            # Stop wscsvc service
+            Stop-Service 'wscsvc' -Force -ErrorAction SilentlyContinue
+            Stop-Process -Name 'MpCmdRun' -Force -ErrorAction SilentlyContinue
+            
+            # Try MpCmdRun -DisableService
+            $mpcmdPath = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+            if (Test-Path $mpcmdPath) {
+                Push-Location "$env:ProgramFiles\Windows Defender"
+                Start-Process -FilePath $mpcmdPath -ArgumentList '-DisableService -HighPriority' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                Pop-Location
+                
+                # Wait for MsMpEng to stop
+                $wait = 10
+                while ((Get-Process -Name 'MsMpEng' -ErrorAction SilentlyContinue) -and $wait -gt 0) {
+                    $wait--
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
+        catch {
+            Write-Host "    $($script:StatusSymbols.Warning) MpCmdRun method error: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    
     for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
         try {
             if ($attempt -gt 1) {
@@ -267,11 +387,18 @@ function Disable-RealtimeProtection {
             # Use PowerShell cmdlet
             Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
             Set-MpPreference -DisableIntrusionPreventionSystem $true -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableBehaviorMonitoring $true -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableBlockAtFirstSeen $true -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableIOAVProtection $true -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableScriptScanning $true -ErrorAction SilentlyContinue
             
             # Force disable through registry
             $rtPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection"
             if (Test-Path $rtPath) {
                 Set-ItemProperty -Path $rtPath -Name "DisableRealtimeMonitoring" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $rtPath -Name "DisableBehaviorMonitoring" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $rtPath -Name "DisableOnAccessProtection" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $rtPath -Name "DisableScanOnRealtimeEnable" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
             }
             
             # Additional registry paths for comprehensive disable
@@ -284,6 +411,11 @@ function Disable-RealtimeProtection {
                     New-Item -Path $path -Force -ErrorAction SilentlyContinue | Out-Null 
                 }
                 Set-ItemProperty -Path $path -Name "DisableRealtimeMonitoring" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $path -Name "DisableBehaviorMonitoring" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $path -Name "DisableOnAccessProtection" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $path -Name "DisableScanOnRealtimeEnable" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $path -Name "DisableIOAVProtection" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $path -Name "DisableIntrusionPreventionSystem" -Value 1 -Type DWORD -Force -ErrorAction SilentlyContinue
             }
             
             # Wait a moment for changes to take effect
@@ -436,22 +568,74 @@ function Set-GroupPolicies {
     Write-Host "  Applying group policies and registry settings..." -ForegroundColor Cyan
     $allSuccess = $true
 
-    # Define all settings to apply
+    # Define all settings to apply (enhanced for Windows 11 25H2)
     $policies = @(
+        # Core Defender disable
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'DisableAntiSpyware'; Value = 1; DisplayName = "Disable Defender (DisableAntiSpyware)" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'DisableAntiVirus'; Value = 1; DisplayName = "Disable AntiVirus" },
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'ServiceKeepAlive'; Value = 0; DisplayName = "Disable Service Protection (ServiceKeepAlive)" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'AllowFastServiceStartup'; Value = 0; DisplayName = "Disable Fast Service Startup" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'DisableRoutinelyTakingAction'; Value = 1; DisplayName = "Disable Auto Remediation" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'DisableLocalAdminMerge'; Value = 1; DisplayName = "Disable Local Admin Merge" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'; Name = 'PUAProtection'; Value = 0; DisplayName = "Disable PUA Protection" },
+        
+        # Real-Time Protection
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableBehaviorMonitoring'; Value = 1; DisplayName = "Disable Behavior Monitoring" },
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableOnAccessProtection'; Value = 1; DisplayName = "Disable Scan All Downloaded Files and Attachments" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableOnAccessProtection'; Value = 1; DisplayName = "Disable On Access Protection" },
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableScanOnRealtimeEnable'; Value = 1; DisplayName = "Disable Real-time Scanning" },
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates'; Name = 'DefinitionUpdateFileSharesSources'; Value = 0; DisplayName = "Turn Off Signature Updates" }
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableRealtimeMonitoring'; Value = 1; DisplayName = "Disable Realtime Monitoring" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableIOAVProtection'; Value = 1; DisplayName = "Disable IOAV Protection" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableIntrusionPreventionSystem'; Value = 1; DisplayName = "Disable Intrusion Prevention" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableRawWriteNotification'; Value = 1; DisplayName = "Disable Raw Write Notification" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection'; Name = 'DisableInformationProtectionControl'; Value = 1; DisplayName = "Disable Information Protection Control" },
+        
+        # Signature Updates
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates'; Name = 'ForceUpdateFromMU'; Value = 0; DisplayName = "Disable Force Update From MU" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates'; Name = 'UpdateOnStartUp'; Value = 0; DisplayName = "Disable Update On StartUp" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Signature Updates'; Name = 'DisableScanOnUpdate'; Value = 1; DisplayName = "Disable Scan On Update" },
+        
+        # SpyNet/MAPS
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'DisableBlockAtFirstSeen'; Value = 1; DisplayName = "Disable Block At First Seen" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Value = 0; DisplayName = "Disable SpyNet Reporting" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SubmitSamplesConsent'; Value = 2; DisplayName = "Never Send Samples" },
+        
+        # MpEngine
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\MpEngine'; Name = 'MpEnablePus'; Value = 0; DisplayName = "Disable PUS in Engine" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\MpEngine'; Name = 'MpCloudBlockLevel'; Value = 0; DisplayName = "Disable Cloud Block" },
+        
+        # Scan settings
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Scan'; Name = 'DisableHeuristics'; Value = 1; DisplayName = "Disable Heuristics" },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Scan'; Name = 'DisableRestorePoint'; Value = 1; DisplayName = "Disable Restore Point" },
+        
+        # Network Protection  
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\Network Protection'; Name = 'EnableNetworkProtection'; Value = 0; DisplayName = "Disable Network Protection" },
+        
+        # Controlled Folder Access
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access'; Name = 'EnableControlledFolderAccess'; Value = 0; DisplayName = "Disable Controlled Folder Access" }
     )
+    
+    # Windows 11 25H2 specific policies
+    if ($script:Windows11_25H2) {
+        Write-Host "  Adding Windows 11 25H2 specific policies..." -ForegroundColor Cyan
+        $policies += @(
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Defender'; Name = 'DisableAntiSpyware'; Value = 1; DisplayName = "Direct Disable AntiSpyware" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Defender'; Name = 'DisableAntiVirus'; Value = 1; DisplayName = "Direct Disable AntiVirus" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Defender'; Name = 'PassiveMode'; Value = 1; DisplayName = "Enable Passive Mode" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowRealtimeMonitoring'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable Realtime" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowBehaviorMonitoring'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable Behavior" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowCloudProtection'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable Cloud" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowIOAVProtection'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable IOAV" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\AllowOnAccessProtection'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable OnAccess" },
+            @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\Defender\EnableNetworkProtection'; Name = 'value'; Value = 0; DisplayName = "PolicyManager: Disable Network Prot" }
+        )
+    }
 
     foreach ($policy in $policies) {
         try {
             if (!(Test-Path $policy.Path)) {
-                New-Item -Path $policy.Path -Force | Out-Null
+                New-Item -Path $policy.Path -Force -ErrorAction SilentlyContinue | Out-Null
             }
-            Set-ItemProperty -Path $policy.Path -Name $policy.Name -Value $policy.Value -Type DWORD -Force
+            Set-ItemProperty -Path $policy.Path -Name $policy.Name -Value $policy.Value -Type DWORD -Force -ErrorAction Stop
             
             # Verify
             $currentValue = (Get-ItemProperty -Path $policy.Path -Name $policy.Name -ErrorAction SilentlyContinue)."$($policy.Name)"
@@ -462,6 +646,16 @@ function Set-GroupPolicies {
                 Write-Host "    $($script:StatusSymbols.Warning) $($policy.DisplayName) setting failed (Expected: $($policy.Value), Actual: $currentValue)" -ForegroundColor Yellow
                 $allSuccess = $false
             }
+        }
+        catch [System.Security.SecurityException] {
+            # Permission denied - likely Tamper Protection blocking this
+            Write-Host "    $($script:StatusSymbols.Warning) $($policy.DisplayName) - Access denied (Tamper Protection active)" -ForegroundColor Yellow
+            $allSuccess = $false
+        }
+        catch [System.UnauthorizedAccessException] {
+            # Unauthorized access - likely protected registry key
+            Write-Host "    $($script:StatusSymbols.Warning) $($policy.DisplayName) - Protected registry key" -ForegroundColor Yellow
+            $allSuccess = $false
         }
         catch {
             Write-Host "    $($script:StatusSymbols.Error) $($policy.DisplayName) error during setting: $($_.Exception.Message)" -ForegroundColor Red
@@ -475,7 +669,30 @@ function Disable-DefenderServices {
     # Categorize services by expected disable-ability
     $primaryServices = @("WinDefend", "WdNisSvc", "Sense", "SecurityHealthService")  # Main targets
     $driverServices = @("WdNisDrv", "WdFilter", "WdBoot")  # Often system-protected
+    
+    # Windows 11 25H2 additional services
+    if ($script:Windows11_25H2) {
+        $primaryServices += @("MsSecCore", "MsSecFlt", "MsSecWfp", "webthreatdefusrsvc", "webthreatdefsvc", "SgrmAgent", "SgrmBroker")
+        Write-Host "  Including Windows 11 25H2 specific services..." -ForegroundColor Cyan
+    }
+    
     $services = $primaryServices + $driverServices
+    
+    # For Windows 11 25H2, use TrustedInstaller method first
+    if ($script:Windows11_25H2) {
+        Write-Host "  Using TrustedInstaller to delete service registry keys..." -ForegroundColor Cyan
+        $deleteCommands = @()
+        foreach ($svc in $services) {
+            $deleteCommands += "Reg.exe delete 'HKLM\SYSTEM\CurrentControlSet\Services\$svc' /f 2>`$null"
+        }
+        # Also remove WMI Autologger entries
+        $deleteCommands += "Reg.exe delete 'HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderAuditLogger' /f 2>`$null"
+        $deleteCommands += "Reg.exe delete 'HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderApiLogger' /f 2>`$null"
+        
+        $tiCommand = $deleteCommands -join "; "
+        Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+        Start-Sleep -Seconds 2
+    }
     
     if ($script:PsExecPath) {
         Write-Host "  Using PsExec with SYSTEM privileges to disable services..." -ForegroundColor Cyan
@@ -617,15 +834,6 @@ if (`$successCount -ge (`$totalCount - 2)) {
         $primaryProtected = ($protectedServices | Where-Object { $_ -in $primaryServices }).Count
         $primaryFailed = ($failedServices | Where-Object { $_ -in $primaryServices }).Count
          
-        $driverDisabled = ($disabledServices | Where-Object { $_ -in $driverServices }).Count
-        $driverProtected = ($protectedServices | Where-Object { $_ -in $driverServices }).Count
-         
-        # Primary services success rate (more important)
-        $primarySuccessRate = if ($primaryServices.Count -gt 0) { 
-             ($primaryDisabled + $primaryProtected) / $primaryServices.Count 
-        }
-        else { 1.0 }
-         
         # Overall success rate (protected services count as partial success)
         $overallSuccessRate = ($disabledServices.Count + $protectedServices.Count) / $services.Count
          
@@ -766,9 +974,25 @@ function Invoke-Phase3 {
     $updateBlockResult = Block-DefenderUpdates
     Add-Result "BlockDefenderUpdates" $updateBlockResult
     
+    # 3.6 Block Defender Process Launch (Win11 25H2 specific)
+    if ($script:Windows11_25H2) {
+        Write-Host "[3.6] Blocking Defender Process Launch (Win11 25H2)..." -ForegroundColor Yellow
+        $blockProcessResult = Block-DefenderProcessLaunch
+        Add-Result "BlockProcessLaunch" $blockProcessResult
+        
+        Write-Host "[3.7] Cleaning up Defender Registry Classes..." -ForegroundColor Yellow
+        $cleanupResult = Remove-DefenderRegistryClasses
+        Add-Result "RegistryCleanup" $cleanupResult
+    }
+    
     Write-Host ""
     Write-Host "$($script:StatusSymbols.Success) Phase 3 completed" -ForegroundColor Green
-    Show-PhaseResults @("SmartScreen", "ContextMenu", "ScheduledTasks", "HideSettingsPage", "BlockDefenderUpdates")
+    
+    $phaseItems = @("SmartScreen", "ContextMenu", "ScheduledTasks", "HideSettingsPage", "BlockDefenderUpdates")
+    if ($script:Windows11_25H2) {
+        $phaseItems += @("BlockProcessLaunch", "RegistryCleanup")
+    }
+    Show-PhaseResults $phaseItems
 }
 
 function Disable-SmartScreen {
@@ -893,6 +1117,153 @@ function Block-DefenderUpdates {
         Write-Host "  $($script:StatusSymbols.Error) Block updates failed: $($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
+}
+
+# ==============================================================================
+# Windows 11 25H2 Specific Functions
+# ==============================================================================
+
+function Block-DefenderProcessLaunch {
+    # Block Defender executables using Image File Execution Options (IFEO)
+    # This prevents Defender processes from launching by assigning a fake debugger
+    Write-Host "  Blocking Defender process launch via IFEO..." -ForegroundColor Cyan
+    
+    $processesToBlock = @(
+        "MsMpEng.exe",
+        "MpCmdRun.exe",
+        "NisSrv.exe",
+        "SecurityHealthService.exe",
+        "SecurityHealthSystray.exe",
+        "smartscreen.exe",
+        "MpDefenderCoreService.exe"
+    )
+    
+    $allSuccess = $true
+    $ifeoPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    
+    # For Windows 11 25H2, use TrustedInstaller FIRST (more reliable)
+    if ($script:Windows11_25H2) {
+        Write-Host "    Using TrustedInstaller for IFEO blocking..." -ForegroundColor Gray
+        try {
+            $regCommands = @()
+            foreach ($proc in $processesToBlock) {
+                $regCommands += "Reg.exe add 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$proc' /v Debugger /t REG_SZ /d 'systray.exe' /f 2>`$null"
+            }
+            $tiCommand = $regCommands -join "; "
+            Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+            Start-Sleep -Seconds 1
+            Write-Host "    $($script:StatusSymbols.Success) TrustedInstaller IFEO blocking completed" -ForegroundColor Green
+        }
+        catch {
+            Write-Host "    $($script:StatusSymbols.Warning) TrustedInstaller IFEO method failed, trying PsExec..." -ForegroundColor Yellow
+        }
+    }
+    
+    # Use PsExec if available for additional enforcement
+    if ($script:PsExecPath) {
+        Write-Host "    Using PsExec for IFEO blocking..." -ForegroundColor Gray
+        $tempScript = Join-Path $env:TEMP "BlockIFEO.ps1"
+        $scriptContent = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$processes = @('MsMpEng.exe', 'MpCmdRun.exe', 'NisSrv.exe', 'SecurityHealthService.exe', 'SecurityHealthSystray.exe', 'smartscreen.exe', 'MpDefenderCoreService.exe')
+`$ifeoPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+foreach (`$proc in `$processes) {
+    `$procPath = Join-Path `$ifeoPath `$proc
+    if (!(Test-Path `$procPath)) { New-Item -Path `$procPath -Force 2>`$null | Out-Null }
+    Set-ItemProperty -Path `$procPath -Name 'Debugger' -Value 'systray.exe' -Type String -Force 2>`$null
+}
+exit 0
+"@
+        $scriptContent | Out-File -FilePath $tempScript -Encoding ASCII -Force
+        Start-Process -FilePath $script:PsExecPath -ArgumentList "-accepteula", "-s", "-nobanner", "powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue 2>$null
+        Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
+    }
+    
+    # Verify results (suppress errors during verification)
+    $blockedCount = 0
+    foreach ($proc in $processesToBlock) {
+        $procPath = Join-Path $ifeoPath $proc
+        $debugger = (Get-ItemProperty -Path $procPath -Name 'Debugger' -ErrorAction SilentlyContinue).Debugger
+        if ($debugger -eq 'systray.exe') {
+            Write-Host "    $($script:StatusSymbols.Success) Blocked: $proc" -ForegroundColor Green
+            $blockedCount++
+        }
+        else {
+            Write-Host "    $($script:StatusSymbols.Warning) Could not verify: $proc" -ForegroundColor Yellow
+        }
+    }
+    
+    $allSuccess = ($blockedCount -ge 3)  # Consider success if at least 3 processes blocked
+    if ($allSuccess) {
+        Write-Host "    $($script:StatusSymbols.Success) IFEO blocking: $blockedCount/$($processesToBlock.Count) processes blocked" -ForegroundColor Green
+    }
+    else {
+        Write-Host "    $($script:StatusSymbols.Warning) IFEO blocking: $blockedCount/$($processesToBlock.Count) processes blocked" -ForegroundColor Yellow
+    }
+    
+    return $allSuccess
+}
+
+function Remove-DefenderRegistryClasses {
+    # Remove Defender COM classes and WMI autologger
+    Write-Host "  Removing Defender registry classes..." -ForegroundColor Cyan
+    
+    $classesToRemove = @(
+        'HKLM:\SOFTWARE\Classes\CLSID\{2781761E-28E0-4109-99FE-B9D127C57AFE}',
+        'HKLM:\SOFTWARE\Classes\CLSID\{2781761E-28E2-4109-99FE-B9D127C57AFE}',
+        'HKLM:\SOFTWARE\Classes\CLSID\{195B4D07-3DE2-4744-BBF2-D90121AE785B}',
+        'HKLM:\SOFTWARE\Classes\CLSID\{A7C452EF-8E9F-42EB-9F2B-245613CA0DC9}',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderAuditLogger',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\DefenderApiLogger'
+    )
+    
+    $allSuccess = $true
+    
+    # Use TrustedInstaller for registry class removal
+    $deleteCommands = @()
+    foreach ($class in $classesToRemove) {
+        $regPath = $class -replace 'HKLM:', 'HKLM'
+        $deleteCommands += "Reg.exe delete '$regPath' /f 2>`$null"
+    }
+    
+    try {
+        $tiCommand = $deleteCommands -join "; "
+        Invoke-TrustedInstaller -Command $tiCommand | Out-Null
+        Write-Host "    $($script:StatusSymbols.Success) Defender registry classes removal attempted" -ForegroundColor Green
+    }
+    catch {
+        Write-Host "    $($script:StatusSymbols.Warning) Some registry classes could not be removed" -ForegroundColor Yellow
+        $allSuccess = $false
+    }
+    
+    # Remove firewall defender rules
+    try {
+        $fwPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\RestrictedServices\Static\System'
+        if (Test-Path $fwPath) {
+            Remove-ItemProperty -Path $fwPath -Name 'WindowsDefender-1' -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $fwPath -Name 'WindowsDefender-2' -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $fwPath -Name 'WindowsDefender-3' -Force -ErrorAction SilentlyContinue
+            Write-Host "    $($script:StatusSymbols.Success) Removed Defender firewall rules" -ForegroundColor Green
+        }
+    }
+    catch {
+        # Non-critical, continue
+    }
+    
+    # Disable Security Center override
+    try {
+        $scPath = 'HKLM:\SOFTWARE\Microsoft\Security Center'
+        if (!(Test-Path $scPath)) { New-Item -Path $scPath -Force | Out-Null }
+        Set-ItemProperty -Path $scPath -Name 'FirstRunDisabled' -Value 1 -Type DWORD -Force
+        Set-ItemProperty -Path $scPath -Name 'AntiVirusOverride' -Value 1 -Type DWORD -Force
+        Set-ItemProperty -Path $scPath -Name 'FirewallOverride' -Value 1 -Type DWORD -Force
+        Write-Host "    $($script:StatusSymbols.Success) Security Center overrides applied" -ForegroundColor Green
+    }
+    catch {
+        Write-Host "    $($script:StatusSymbols.Warning) Security Center override failed" -ForegroundColor Yellow
+    }
+    
+    return $allSuccess
 }
 
 # ==============================================================================
